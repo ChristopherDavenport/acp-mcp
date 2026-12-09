@@ -1,0 +1,20 @@
+{
+  "agents": [
+    {
+      "name": "claude_code",
+      "description": "Claude Code: strong at multi-file edits, refactors and reading large codebases.",
+      "command": "npx",
+      "args": ["-y", "@agentclientprotocol/claude-agent-acp@0.116.0"],
+      "permission": "ask",
+      "timeout": "30m"
+    },
+    {
+      "name": "codex",
+      "description": "OpenAI Codex CLI: a second opinion, or a parallel worker on independent tasks.",
+      "command": "npx",
+      "args": ["-y", "@zed-industries/codex-acp@0.16.0"],
+      "permission": "ask",
+      "timeout": "30m"
+    }
+  ]
+}
