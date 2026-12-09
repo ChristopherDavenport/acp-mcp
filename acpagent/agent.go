@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ChristopherDavenport/agenttool"
 	acp "github.com/coder/acp-go-sdk"
 )
 
@@ -50,6 +51,10 @@ var (
 type Agent struct {
 	spec   Spec
 	logger *slog.Logger
+	events agenttool.EventSink
+	// epoch and eventSeq make event ids unique across restarts.
+	epoch    int64
+	eventSeq atomic.Int64
 
 	startMu sync.Mutex // serialises starting the process
 
@@ -71,7 +76,7 @@ func New(spec Spec, opts ...Option) (*Agent, error) {
 	if err := spec.Validate(); err != nil {
 		return nil, err
 	}
-	a := &Agent{spec: spec, sessions: map[acp.SessionId]*session{}}
+	a := &Agent{spec: spec, sessions: map[acp.SessionId]*session{}, epoch: time.Now().UnixNano()}
 	for _, o := range opts {
 		o(a)
 	}
@@ -97,6 +102,10 @@ type process struct {
 	terms  *terminals
 	exited chan struct{}
 	err    error // cmd.Wait's, once exited is closed
+
+	// setup is the context of the caller opening or loading a session,
+	// whose user answers a question the agent asks meanwhile.
+	setup atomic.Pointer[context.Context]
 }
 
 func (p *process) alive() bool {
@@ -143,10 +152,25 @@ type session struct {
 	sem     chan struct{} // one prompt at a time
 	cur     atomic.Pointer[turn]
 	created time.Time
+	// loading is set while session/load replays the history, which is
+	// not activity.
+	loading atomic.Bool
+	idle    idle
 
 	// Guarded by Agent.mu.
 	turns    int
 	lastUsed time.Time
+
+	lastCallID atomic.Pointer[string]
+}
+
+// cause is the call whose prompt last ran on s, which caused what the
+// agent does after it.
+func (s *session) cause() string {
+	if id := s.lastCallID.Load(); id != nil {
+		return *id
+	}
+	return ""
 }
 
 // ensure returns the running process, starting it if needed.
@@ -221,6 +245,7 @@ func (a *Agent) start(ctx context.Context) (*process, error) {
 		p.terms.closeAll()
 		close(p.exited)
 		a.logger.Debug("agent process exited", "err", p.err)
+		a.processExited(p)
 	}()
 
 	fail := func(err error) (*process, error) {
@@ -237,6 +262,9 @@ func (a *Agent) start(ctx context.Context) (*process, error) {
 		ClientCapabilities: acp.ClientCapabilities{
 			Fs:       acp.FileSystemCapabilities{ReadTextFile: a.spec.FS, WriteTextFile: a.spec.FS},
 			Terminal: a.spec.Terminal,
+			// Questions go to whoever the calling harness asks; with
+			// nobody, they are cancelled.
+			Elicitation: &acp.ElicitationCapabilities{Form: &acp.ElicitationFormCapabilities{}, Url: &acp.ElicitationUrlCapabilities{}},
 		},
 		ClientInfo: &acp.Implementation{Name: "acp-mcp", Version: Version},
 	})
@@ -270,6 +298,13 @@ func stopProcess(p *process) {
 	}
 	signalGroup(p.cmd, true)
 	<-p.exited
+}
+
+// owns reports whether pid is the agent's running process.
+func (a *Agent) owns(pid int) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.proc != nil && a.proc.alive() && a.proc.cmd.Process.Pid == pid
 }
 
 // Close stops the agent's process; the agent cannot be used after.
@@ -345,6 +380,8 @@ func (a *Agent) newSession(ctx context.Context, cwd string) (*session, error) {
 	if err != nil {
 		return nil, err
 	}
+	p.setup.Store(&ctx)
+	defer p.setup.CompareAndSwap(&ctx, nil)
 	resp, err := p.conn.NewSession(ctx, acp.NewSessionRequest{Cwd: cwd, McpServers: a.mcpServers()})
 	if err != nil {
 		if p.dead() {
@@ -384,9 +421,13 @@ func (a *Agent) existing(ctx context.Context, id acp.SessionId, cwd string) (*se
 		return nil, err
 	}
 	ns := &session{id: id, cwd: cwd, proc: p, sem: make(chan struct{}, 1), created: time.Now()}
-	// Registered before loading with no turn, so the history the agent
-	// replays as updates is dropped.
+	// Registered before loading, marked loading, so the history the
+	// agent replays as updates is dropped.
+	ns.loading.Store(true)
+	defer ns.loading.Store(false)
 	a.register(ns)
+	p.setup.Store(&ctx)
+	defer p.setup.CompareAndSwap(&ctx, nil)
 	if _, err := p.conn.LoadSession(ctx, acp.LoadSessionRequest{SessionId: id, Cwd: cwd, McpServers: a.mcpServers()}); err != nil {
 		a.mu.Lock()
 		delete(a.sessions, id)
@@ -407,11 +448,21 @@ type PromptInput struct {
 	Cwd string
 	// Mode, when set, switches the session to this mode first.
 	Mode string
+	// Attachments are files (absolute paths) and URIs sent with the
+	// prompt; see [Agent.Prompt].
+	Attachments []string
+	// CallID names the tool call that sent the prompt, the cause of
+	// what the agent does after the turn ends.
+	CallID string
 }
 
 // Prompt sends one prompt and waits for the agent's turn to end. The
-// agent's permission requests are put to the user through the
-// agenttool.Elicitor on ctx, under [PermissionAsk]. Cancelling ctx
+// agent's permission requests, under [PermissionAsk], and its questions
+// are put to the user through the agenttool.Elicitor on ctx.
+//
+// An attachment that is an image file goes as an image when the agent
+// takes images, a text file as embedded context when it takes that, and
+// anything else, or any URI, as a resource link. Cancelling ctx
 // cancels the turn (session/cancel) and waits briefly for the agent to
 // stop. The transcript is returned with an error too, holding what the
 // turn got to.
@@ -444,12 +495,26 @@ func (a *Agent) Prompt(ctx context.Context, in PromptInput, obs Observer) (Trans
 	defer func() { <-s.sem }()
 
 	p := s.proc
+	blocks, err := a.promptBlocks(p, in)
+	if err != nil {
+		return Transcript{Agent: a.spec.Name, SessionID: string(s.id)}, err
+	}
 	if in.Mode != "" {
 		if _, err := p.conn.SetSessionMode(ctx, acp.SetSessionModeRequest{SessionId: s.id, ModeId: acp.SessionModeId(in.Mode)}); err != nil {
 			return Transcript{Agent: a.spec.Name, SessionID: string(s.id)}, fmt.Errorf("set mode %q: %w", in.Mode, err)
 		}
 	}
 
+	// What the agent said since the last turn is emitted before this
+	// turn takes the session's updates.
+	a.flushIdle(s)
+	if in.CallID != "" {
+		id := in.CallID
+		s.lastCallID.Store(&id)
+	}
+	if obs.Started != nil {
+		obs.Started(TurnInfo{Agent: a.spec.Name, SessionID: string(s.id), Cwd: s.cwd, PID: p.cmd.Process.Pid})
+	}
 	t := newTurn(ctx, a.spec.Name, s.id, obs)
 	s.cur.Store(t)
 	defer s.cur.Store(nil)
@@ -468,7 +533,7 @@ func (a *Agent) Prompt(ctx context.Context, in PromptInput, obs Observer) (Trans
 		// turn ends with the agent's own answer.
 		resp, err := p.conn.Prompt(context.WithoutCancel(ctx), acp.PromptRequest{
 			SessionId: s.id,
-			Prompt:    []acp.ContentBlock{acp.TextBlock(in.Prompt)},
+			Prompt:    blocks,
 		})
 		done <- result{resp, err}
 	}()

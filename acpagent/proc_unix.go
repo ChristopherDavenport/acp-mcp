@@ -5,6 +5,8 @@ package acpagent
 import (
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -35,4 +37,37 @@ func signalOf(ps *os.ProcessState) (string, bool) {
 		return "", false
 	}
 	return ws.Signal().String(), true
+}
+
+// processStart is the start time of process pid as /proc gives it, in
+// clock ticks since boot, prefixed with the boot id so a reboot does not
+// match; empty where there is no /proc or no such process.
+func processStart(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return ""
+	}
+	// The command name may hold spaces and parentheses; fields resume
+	// after the last ')'. starttime is field 22, the 20th after it.
+	i := strings.LastIndexByte(string(stat), ')')
+	if i < 0 {
+		return ""
+	}
+	f := strings.Fields(string(stat[i+1:]))
+	if len(f) < 20 {
+		return ""
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(boot)) + ":" + f[19]
+}
+
+// killGroup ends the process group pid leads.
+func killGroup(pid int) {
+	_ = syscall.Kill(-pid, syscall.SIGTERM) // the group may be gone already
 }

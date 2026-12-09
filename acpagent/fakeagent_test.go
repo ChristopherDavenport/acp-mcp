@@ -39,6 +39,12 @@ func fakeSpec(t *testing.T) Spec {
 //	term CMD ARGS    runs CMD in a client terminal and replies with its output
 //	slow             waits for session/cancel
 //	crash            exits with status 3
+//	ask              asks a form question and replies with the answer
+//	askurl           asks a URL question and replies with the action
+//	bg TEXT          ends the turn, then says TEXT and ends a tool call
+//	bgperm           ends the turn, then asks permission
+//	img              replies with an image
+//	blocks           replies with the kinds of the prompt's blocks
 type fakeAgent struct {
 	conn *acp.AgentSideConnection
 
@@ -56,7 +62,8 @@ func runFakeAgent() {
 
 func (a *fakeAgent) Initialize(context.Context, acp.InitializeRequest) (acp.InitializeResponse, error) {
 	return acp.InitializeResponse{ProtocolVersion: acp.ProtocolVersionNumber, AuthMethods: []acp.AuthMethod{},
-		AgentInfo: &acp.Implementation{Name: "fake", Version: "1"}}, nil
+		AgentInfo:         &acp.Implementation{Name: "fake", Version: "1"},
+		AgentCapabilities: acp.AgentCapabilities{PromptCapabilities: acp.PromptCapabilities{Image: true, EmbeddedContext: true}}}, nil
 }
 
 func (a *fakeAgent) Authenticate(context.Context, acp.AuthenticateRequest) (acp.AuthenticateResponse, error) {
@@ -175,6 +182,75 @@ func (a *fakeAgent) Prompt(ctx context.Context, req acp.PromptRequest) (acp.Prom
 		}
 	case "crash":
 		os.Exit(3)
+	case "ask":
+		resp, err := a.conn.CreateElicitation(ctx, acp.CreateElicitationRequest{Form: &acp.CreateElicitationForm{
+			Message: "Which host?",
+			Session: &acp.ElicitationSessionScope{SessionId: s},
+			RequestedSchema: acp.ElicitationSchema{
+				Properties: map[string]acp.ElicitationPropertySchema{"host": {String: &acp.ElicitationPropertySchemaString{}}},
+				Required:   []string{"host"},
+			},
+		}})
+		if err != nil {
+			return acp.PromptResponse{}, err
+		}
+		switch {
+		case resp.Accept != nil && resp.Accept.Content["host"].String != nil:
+			a.say(ctx, s, "host: "+string(*resp.Accept.Content["host"].String))
+		case resp.Decline != nil:
+			a.say(ctx, s, "declined")
+		default:
+			a.say(ctx, s, "cancelled")
+		}
+	case "askurl":
+		resp, err := a.conn.CreateElicitation(ctx, acp.CreateElicitationRequest{Url: &acp.CreateElicitationUrl{
+			Message: "Sign in", Url: "https://example.com/login", ElicitationId: "e1",
+			Session: &acp.ElicitationSessionScope{SessionId: s},
+		}})
+		if err != nil {
+			return acp.PromptResponse{}, err
+		}
+		if resp.Accept != nil {
+			a.say(ctx, s, "url accepted")
+		} else {
+			a.say(ctx, s, "url not accepted")
+		}
+	case "bg":
+		a.say(ctx, s, "started")
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			bg := context.Background()
+			a.say(bg, s, "background ")
+			a.say(bg, s, rest)
+			_ = a.conn.SessionUpdate(bg, acp.SessionNotification{SessionId: s, Update: acp.StartToolCall("b1", "npm test", acp.WithStartStatus(acp.ToolCallStatusInProgress))})
+			_ = a.conn.SessionUpdate(bg, acp.SessionNotification{SessionId: s, Update: acp.UpdateToolCall("b1", acp.WithUpdateStatus(acp.ToolCallStatusCompleted))})
+		}()
+	case "bgperm":
+		a.say(ctx, s, "started")
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			_, _ = a.conn.RequestPermission(context.Background(), acp.RequestPermissionRequest{
+				SessionId: s,
+				ToolCall:  acp.ToolCallUpdate{ToolCallId: "p1", Title: acp.PatchSet("git push")},
+				Options:   []acp.PermissionOption{{OptionId: "allow", Name: "Allow", Kind: acp.PermissionOptionKindAllowOnce}, {OptionId: "reject", Name: "Reject", Kind: acp.PermissionOptionKindRejectOnce}},
+			})
+		}()
+	case "img":
+		a.say(ctx, s, "here it is")
+		_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{SessionId: s, Update: acp.UpdateAgentMessage(acp.ImageBlock("aGk=", "image/png"))})
+	case "blocks":
+		var kinds []string
+		for _, b := range req.Prompt[1:] {
+			switch {
+			case b.Image != nil:
+				kinds = append(kinds, "image:"+b.Image.MimeType)
+			case b.Resource != nil && b.Resource.Resource.TextResourceContents != nil:
+				kinds = append(kinds, "resource:"+b.Resource.Resource.TextResourceContents.Text)
+			case b.ResourceLink != nil:
+				kinds = append(kinds, "link:"+b.ResourceLink.Uri)
+			}
+		}
+		a.say(ctx, s, strings.Join(kinds, " "))
 	default:
 		a.say(ctx, s, "unknown")
 	}

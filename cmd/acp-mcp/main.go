@@ -24,8 +24,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -71,7 +74,7 @@ func run(ctx context.Context, args []string) error {
 
 const usage = `usage:
   acp-mcp [serve] [-config FILE] [-http ADDR] [-v]   serve the agents' tools over MCP
-  acp-mcp run [-config FILE] [-session ID] [-cwd DIR] [-mode MODE] [-permission ask|allow|deny] [-json] [-stream] AGENT PROMPT...
+  acp-mcp run [-config FILE] [-session ID] [-cwd DIR] [-mode MODE] [-attach FILE]... [-permission ask|allow|deny] [-json] [-stream] AGENT PROMPT...
   acp-mcp list [-config FILE]`
 
 func configPath(flagValue string) (string, error) {
@@ -88,7 +91,7 @@ func configPath(flagValue string) (string, error) {
 	return filepath.Join(dir, "acp-mcp", "config.json"), nil
 }
 
-func loadAgents(path string, logger *slog.Logger) ([]*acpagent.Agent, error) {
+func loadAgents(path string, logger *slog.Logger, opts ...acpagent.Option) ([]*acpagent.Agent, error) {
 	p, err := configPath(path)
 	if err != nil {
 		return nil, err
@@ -102,7 +105,7 @@ func loadAgents(path string, logger *slog.Logger) ([]*acpagent.Agent, error) {
 	}
 	agents := make([]*acpagent.Agent, 0, len(cfg.Agents))
 	for _, s := range cfg.Agents {
-		a, err := acpagent.New(s, acpagent.WithLogger(logger))
+		a, err := acpagent.New(s, append([]acpagent.Option{acpagent.WithLogger(logger)}, opts...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -128,7 +131,8 @@ func serve(ctx context.Context, args []string) error {
 		return err
 	}
 	logger := newLogger(*verbose)
-	agents, err := loadAgents(*config, logger)
+	activity := &agenttool.LocalEvents{}
+	agents, err := loadAgents(*config, logger, acpagent.WithEvents(activity))
 	if err != nil {
 		return err
 	}
@@ -138,21 +142,11 @@ func serve(ctx context.Context, args []string) error {
 			logger.Warn("stopping agents", "err", err)
 		}
 	}()
-	opts := mcpserver.Options{Instructions: instructions, Logger: logger}
-	newServer := func() (*sdk.Server, error) {
-		srv, err := opts.NewServer("acp-mcp", acpagent.Version, tools...)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := mcpserver.AddTasks(srv, mcpserver.TasksOptions{}); err != nil {
-			return nil, err
-		}
-		return srv, nil
-	}
-	srv, err := newServer()
+	srv, events, err := newServer(ctx, tools, activity, logger)
 	if err != nil {
 		return err
 	}
+	defer events.Close()
 	if *addr == "" {
 		err := srv.Run(ctx, &sdk.StdioTransport{})
 		if ctx.Err() != nil {
@@ -160,7 +154,7 @@ func serve(ctx context.Context, args []string) error {
 		}
 		return err
 	}
-	h := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return srv }, nil)
+	h := events.HTTPHandler(sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return srv }, nil))
 	hs := &http.Server{Addr: *addr, Handler: h, ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServe() }()
@@ -175,6 +169,75 @@ func serve(ctx context.Context, args []string) error {
 	}
 }
 
+// newServer is the MCP server of tools: their calls, MCP Tasks for a
+// client that takes them, and the agents' activity as MCP Events.
+func newServer(ctx context.Context, tools agenttool.Set, activity *agenttool.LocalEvents, logger *slog.Logger) (*sdk.Server, *mcpserver.Events, error) {
+	opts := mcpserver.Options{Instructions: instructions, Logger: logger}
+	srv, err := opts.NewServer("acp-mcp", acpagent.Version, tools...)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := mcpserver.AddTasks(srv, mcpserver.TasksOptions{}); err != nil {
+		return nil, nil, err
+	}
+	events, err := mcpserver.AddEvents(srv, mcpserver.EventsOptions{})
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := serveActivity(ctx, events, activity, logger); err != nil {
+		events.Close()
+		return nil, nil, err
+	}
+	return srv, events, nil
+}
+
+const activityArgs = `{"type":"object","properties":{` +
+	`"agent":{"type":"string","description":"Only this agent's activity; empty for every agent's."},` +
+	`"session_id":{"type":"string","description":"Only this session's activity; empty for every session's."}}}`
+
+// serveActivity serves the agents' activity outside their turns as the
+// MCP event type acpagent.ActivityEvent, filtered by agent and session.
+func serveActivity(ctx context.Context, events *mcpserver.Events, activity *agenttool.LocalEvents, logger *slog.Logger) error {
+	et, err := events.Register(mcpserver.EventDef{
+		Name:          acpagent.ActivityEvent,
+		Description:   "What an ACP agent does while no prompt is waiting on it: a message or tool call from work that went on after its turn, a permission request nobody could be asked, its process exiting with sessions open.",
+		InputSchema:   json.RawMessage(activityArgs),
+		PayloadSchema: acpagent.ActivitySchema,
+		EmitOnly:      true,
+		Match: func(_ mcpserver.EventContext, ev mcpserver.Event, args json.RawMessage) bool {
+			var want, got struct {
+				Agent     string `json:"agent"`
+				SessionID string `json:"session_id"`
+			}
+			if len(args) > 0 && json.Unmarshal(args, &want) != nil {
+				return false
+			}
+			if json.Unmarshal(ev.Data, &got) != nil {
+				return false
+			}
+			return (want.Agent == "" || want.Agent == got.Agent) && (want.SessionID == "" || want.SessionID == got.SessionID)
+		},
+	})
+	if err != nil {
+		return err
+	}
+	go func() {
+		if err := activity.Watch(ctx, "", sinkFunc(func(ev agenttool.EventOccurrence) error {
+			return et.Emit(mcpserver.Event{ID: ev.ID, Time: ev.Time, Data: ev.Data})
+		})); err != nil && ctx.Err() == nil {
+			logger.Warn("activity events stopped", "err", err)
+		}
+	}()
+	return nil
+}
+
+// sinkFunc is an agenttool.EventSink that hands each event to a func and
+// has no use for gaps: the MCP ring reports its own.
+type sinkFunc func(agenttool.EventOccurrence) error
+
+func (f sinkFunc) Emit(_ context.Context, ev agenttool.EventOccurrence) error { return f(ev) }
+func (f sinkFunc) Gap(context.Context, string) error                          { return nil }
+
 func runOnce(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	config := fs.String("config", "", "config file")
@@ -182,6 +245,8 @@ func runOnce(ctx context.Context, args []string) error {
 	cwd := fs.String("cwd", "", "working directory of a new session")
 	mode := fs.String("mode", "", "session mode to switch to first")
 	perm := fs.String("permission", "", "override the agent's permission policy: ask, allow or deny")
+	var attach multiFlag
+	fs.Var(&attach, "attach", "file (absolute or relative path) or URI to send with the prompt; repeatable")
 	asJSON := fs.Bool("json", false, "print the transcript as JSON")
 	stream := fs.Bool("stream", false, "stream the agent's text to stdout as it arrives")
 	verbose := fs.Bool("v", false, "log debug output to stderr")
@@ -231,7 +296,14 @@ func runOnce(ctx context.Context, args []string) error {
 	if *stream {
 		obs.Text = func(chunk string) { fmt.Print(chunk) }
 	}
-	tr, err := a.Prompt(ctx, acpagent.PromptInput{Prompt: prompt, SessionID: *session, Cwd: *cwd, Mode: *mode}, obs)
+	for i, f := range attach {
+		if !strings.Contains(f, "://") && !filepath.IsAbs(f) {
+			if attach[i], err = filepath.Abs(f); err != nil {
+				return err
+			}
+		}
+	}
+	tr, err := a.Prompt(ctx, acpagent.PromptInput{Prompt: prompt, SessionID: *session, Cwd: *cwd, Mode: *mode, Attachments: attach}, obs)
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -251,48 +323,147 @@ func runOnce(ctx context.Context, args []string) error {
 	return nil
 }
 
-// ttyElicitor asks permission questions on the controlling terminal, or
-// is nil when there is none, so a run under a harness refuses them.
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+// ttyElicitor asks questions on the controlling terminal, or is nil when
+// there is none, so a run under a harness refuses them.
 func ttyElicitor() agenttool.Elicitor {
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
 		return nil
 	}
 	r := bufio.NewReader(tty)
+	var mu sync.Mutex
 	return func(ctx context.Context, q agenttool.Elicitation) (agenttool.Answer, error) {
-		var form struct {
-			Properties struct {
-				Option struct {
-					OneOf []struct {
-						Const string `json:"const"`
-						Title string `json:"title"`
-					} `json:"oneOf"`
-				} `json:"option"`
-			} `json:"properties"`
-		}
-		if err := json.Unmarshal(q.Schema, &form); err != nil {
-			return agenttool.Answer{}, err
-		}
-		choices := form.Properties.Option.OneOf
-		fmt.Fprintln(tty, "\n"+q.Message)
-		for i, c := range choices {
-			fmt.Fprintf(tty, "  %d) %s\n", i+1, c.Title)
-		}
-		fmt.Fprint(tty, "choice (empty to refuse): ")
+		mu.Lock()
+		defer mu.Unlock()
+		return askTTY(tty, r, q)
+	}
+}
+
+type formProp struct {
+	Type        string   `json:"type"`
+	Title       string   `json:"title"`
+	Description string   `json:"description"`
+	Enum        []string `json:"enum"`
+	OneOf       []struct {
+		Const string `json:"const"`
+		Title string `json:"title"`
+	} `json:"oneOf"`
+}
+
+// askTTY puts q on the terminal: a URL to visit, or a form one field at a
+// time. An empty answer to a required field declines.
+func askTTY(w io.Writer, r *bufio.Reader, q agenttool.Elicitation) (agenttool.Answer, error) {
+	human := agenttool.Answer{By: agenttool.ByHuman}
+	read := func() (string, bool) {
 		line, err := r.ReadString('\n')
-		if err != nil {
+		return strings.TrimSpace(line), err == nil
+	}
+	fmt.Fprintln(w, "\n"+q.Message)
+	if q.URL != "" {
+		fmt.Fprintf(w, "open %s\nthen press Enter when done (n to decline): ", q.URL)
+		line, ok := read()
+		if !ok {
 			return agenttool.Answer{Action: agenttool.ActionCancel}, nil
 		}
-		n, err := strconv.Atoi(strings.TrimSpace(line))
-		if err != nil || n < 1 || n > len(choices) {
-			return agenttool.Answer{Action: agenttool.ActionDecline, By: agenttool.ByHuman}, nil
+		human.Action = agenttool.ActionAccept
+		if strings.EqualFold(line, "n") {
+			human.Action = agenttool.ActionDecline
 		}
-		content, err := json.Marshal(map[string]string{"option": choices[n-1].Const})
-		if err != nil {
-			return agenttool.Answer{}, err
-		}
-		return agenttool.Answer{Action: agenttool.ActionAccept, Content: content, By: agenttool.ByHuman}, nil
+		return human, nil
 	}
+	var form struct {
+		Properties map[string]formProp `json:"properties"`
+		Required   []string            `json:"required"`
+	}
+	if err := json.Unmarshal(q.Schema, &form); err != nil {
+		return agenttool.Answer{}, err
+	}
+	names := make([]string, 0, len(form.Properties))
+	for n := range form.Properties {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	content := map[string]any{}
+	for _, n := range names {
+		p := form.Properties[n]
+		required := slices.Contains(form.Required, n)
+		choices := p.OneOf
+		for _, e := range p.Enum {
+			choices = append(choices, struct {
+				Const string `json:"const"`
+				Title string `json:"title"`
+			}{e, e})
+		}
+		label := cmpOr(p.Title, n)
+		if p.Description != "" {
+			label += " (" + p.Description + ")"
+		}
+		if len(choices) > 0 {
+			fmt.Fprintln(w, label+":")
+			for i, c := range choices {
+				fmt.Fprintf(w, "  %d) %s\n", i+1, cmpOr(c.Title, c.Const))
+			}
+			fmt.Fprint(w, "choice (empty to refuse): ")
+		} else {
+			fmt.Fprintf(w, "%s [%s]: ", label, p.Type)
+		}
+		line, ok := read()
+		if !ok {
+			return agenttool.Answer{Action: agenttool.ActionCancel}, nil
+		}
+		if line == "" {
+			if required {
+				human.Action = agenttool.ActionDecline
+				return human, nil
+			}
+			continue
+		}
+		if len(choices) > 0 {
+			k, err := strconv.Atoi(line)
+			if err != nil || k < 1 || k > len(choices) {
+				human.Action = agenttool.ActionDecline
+				return human, nil
+			}
+			content[n] = choices[k-1].Const
+			continue
+		}
+		switch p.Type {
+		case "integer":
+			v, err := strconv.ParseInt(line, 10, 64)
+			if err != nil {
+				return agenttool.Answer{Action: agenttool.ActionCancel}, nil
+			}
+			content[n] = v
+		case "number":
+			v, err := strconv.ParseFloat(line, 64)
+			if err != nil {
+				return agenttool.Answer{Action: agenttool.ActionCancel}, nil
+			}
+			content[n] = v
+		case "boolean":
+			content[n] = strings.HasPrefix(strings.ToLower(line), "y") || line == "true"
+		default:
+			content[n] = line
+		}
+	}
+	b, err := json.Marshal(content)
+	if err != nil {
+		return agenttool.Answer{}, err
+	}
+	human.Action, human.Content = agenttool.ActionAccept, b
+	return human, nil
+}
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 func list(args []string) error {

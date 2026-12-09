@@ -26,8 +26,14 @@ type Transcript struct {
 	ToolCalls   []ToolCall           `json:"tool_calls,omitempty"`
 	Permissions []PermissionDecision `json:"permissions,omitempty"`
 	Plan        []PlanEntry          `json:"plan,omitempty"`
-	Started     time.Time            `json:"started"`
-	Ended       time.Time            `json:"ended"`
+	// Questions are the agent's own questions to the user
+	// (elicitation/create) and how they were answered.
+	Questions []QuestionRecord `json:"questions,omitempty"`
+	// Images are the images the agent sent in its messages; their data
+	// is not recorded.
+	Images  []Image   `json:"images,omitempty"`
+	Started time.Time `json:"started"`
+	Ended   time.Time `json:"ended"`
 }
 
 // RecordNS names the namespace a recorder writes a transcript under.
@@ -69,20 +75,51 @@ type PermissionDecision struct {
 	Note string `json:"note,omitempty"`
 }
 
+// QuestionRecord is one question the agent put to the user.
+type QuestionRecord struct {
+	Message string `json:"message"`
+	// Mode is "form" or "url".
+	Mode string `json:"mode"`
+	// Action is accept, decline or cancel.
+	Action string `json:"action"`
+	By     string `json:"by"`
+	Note   string `json:"note,omitempty"`
+}
+
+// Image is an image the agent sent.
+type Image struct {
+	MimeType string `json:"mime_type"`
+	// Data is base64, as the agent sent it.
+	Data string `json:"-"`
+}
+
 // PlanEntry is one entry of the agent's plan.
 type PlanEntry struct {
 	Content string `json:"content"`
 	Status  string `json:"status"`
 }
 
-// Observer receives a turn's progress as it happens. Either func may be
-// nil. They are called from the connection's goroutine, one at a time.
+// Observer receives a turn's progress as it happens. Any func may be
+// nil. Status and Text are called from the connection's goroutine, one
+// at a time.
 type Observer struct {
+	// Started is called once the turn's session is known, before the
+	// prompt is sent.
+	Started func(TurnInfo)
 	// Status is a one-line account of a step: a tool call starting or
 	// ending, a permission decision, a plan change.
 	Status func(line string)
 	// Text is a chunk of the agent's message text.
 	Text func(chunk string)
+}
+
+// TurnInfo says where a turn runs.
+type TurnInfo struct {
+	Agent     string
+	SessionID string
+	Cwd       string
+	// PID is the agent process's, which leads its process group.
+	PID int
 }
 
 // turn collects the updates of one prompt turn.
@@ -132,6 +169,9 @@ func (t *turn) update(u acp.SessionUpdate) {
 		if c.MessageId != nil && string(*c.MessageId) != t.lastMsg {
 			t.flush()
 			t.lastMsg = string(*c.MessageId)
+		}
+		if img := c.Content.Image; img != nil {
+			t.t.Images = append(t.t.Images, Image{MimeType: img.MimeType, Data: img.Data})
 		}
 		s := renderBlock(c.Content)
 		t.cur.WriteString(s)
@@ -202,6 +242,18 @@ func (t *turn) permission(d PermissionDecision) {
 	t.status("permission %s: %s (%s)", d.Kind, d.Title, d.By)
 }
 
+func (t *turn) question(q QuestionRecord) {
+	t.mu.Lock()
+	t.t.Questions = append(t.t.Questions, q)
+	t.mu.Unlock()
+	t.status("question (%s): %s → %s (%s)", q.Mode, firstLine(q.Message), q.Action, q.By)
+}
+
+func firstLine(s string) string {
+	s, _, _ = strings.Cut(strings.TrimSpace(s), "\n")
+	return s
+}
+
 // finish ends the turn and returns its transcript.
 func (t *turn) finish(stop acp.StopReason) Transcript {
 	t.mu.Lock()
@@ -214,6 +266,8 @@ func (t *turn) finish(stop acp.StopReason) Transcript {
 	out.ToolCalls = append([]ToolCall(nil), t.t.ToolCalls...)
 	out.Permissions = append([]PermissionDecision(nil), t.t.Permissions...)
 	out.Plan = append([]PlanEntry(nil), t.t.Plan...)
+	out.Questions = append([]QuestionRecord(nil), t.t.Questions...)
+	out.Images = append([]Image(nil), t.t.Images...)
 	return out
 }
 

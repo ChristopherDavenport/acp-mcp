@@ -21,15 +21,33 @@ primary harness ──tool call / MCP──▶ acp-mcp ──ACP (stdio)──�
 
 | Tool | What it does |
 |---|---|
-| `<agent name>` | Send `prompt` to the agent and return its final message plus a footer with the `session_id`. Args: `prompt`, `session_id` (continue a session), `cwd` (new session's directory), `mode` (e.g. `plan`). |
+| `<agent name>` | Send `prompt` to the agent and return its final message plus a footer with the `session_id`. Args: `prompt`, `session_id` (continue a session), `cwd` (new session's directory), `mode` (e.g. `plan`), `attachments` (absolute paths or URIs). |
 | `acp_agents` | List agents, whether each is running, and their sessions. |
 | `acp_close_session` | Close a session (`agent`, `session_id`). |
 
-How the tools behave:
-- **Progress.** Each agent tool call or plan change becomes a progress update (MCP progress notifications).
-- **Tasks.** If the harness declares MCP Tasks (or puts an `agenttool.Tasks` on the context), a prompt runs as a task. The harness gets the task id at once and the answer when the task ends. Otherwise the prompt runs inside the call.
-- **Permissions.** When the agent asks permission (`session/request_permission`), the `permission` policy answers. `ask` (the default) puts the question to the user through the harness's elicitor, which is MCP elicitation over MCP. If nobody can be asked, the request is refused, and the answer footer lists what was refused.
-- **Cancellation.** Cancelling the call sends `session/cancel` and waits briefly for the agent to stop.
+### How ACP maps onto agenttool
+
+ACP is mapped onto the [agenttool](https://github.com/ChristopherDavenport/agenttool) tool contract (RFC 0001) and its tasks and events contract (RFC 0002):
+
+| ACP | agenttool | over MCP |
+|---|---|---|
+| `session/prompt` turn | a tool call; its tool calls and plan changes are progress | `tools/call` with progress notifications |
+| a long turn | a **task** (`RunAsTaskFunc`) when the harness puts `Tasks` on the context; it reports its message and writes output to `TaskWriter` | MCP Tasks |
+| the turn's session | the task's **ref** (`TaskRef`: agent, session, cwd, process), written with `SetTaskRef` | — |
+| resuming after a harness restart | `TaskResumer`: the turn died with its stdio, so the task is recorded **lost**, with the session id to continue. A leftover agent process is ended if its pid and start time match | — |
+| `session/request_permission` | a question through the `Elicitor`, under the `permission` policy | elicitation, or `input_required` on a task |
+| `elicitation/create` (form or URL) | a question through the `Elicitor`; the answer is checked against the form | elicitation, or `input_required` on a task |
+| prompt images, files, links | `attachments`: images inline when the agent takes them, small text files as embedded context, anything else as a `resource_link` | — |
+| agent images | output parts (`InputImage`) beside the text | image content |
+| updates when no turn is running (background work finishing, a permission request nobody could answer, the process exiting) | **events** `acp_session_activity` to the `EventSink` given with `WithEvents`. Each event's cause is the call that last prompted that session | MCP Events (poll), filtered by `agent` and `session_id` |
+| — | the prompt tool's `Flow`: untrusted output, sends `prompt` and `attachments` out | `_meta` |
+
+The prompt tool's `Result.Details` is an `*acpagent.Transcript`: messages, tool calls, permission decisions, questions, plan and image types. It is `Recordable` under `acp-mcp:turn`.
+
+### How the tools behave
+
+- **Permissions.** The `permission` policy answers the agent's requests: `ask` (the default), `allow` or `deny`. If nobody can be asked, the request is refused, and the answer footer lists what was refused.
+- **Cancellation.** Cancelling a call or a task sends `session/cancel` and waits briefly for the agent to stop.
 - **Sessions.** Different sessions run in parallel; prompts to the same session queue. One agent process is shared by all its sessions. If it exits, it restarts on the next call, and its sessions are reloaded when the agent supports `session/load`.
 
 ## Config
@@ -104,21 +122,22 @@ for _, s := range cfg.Agents {
 tools := acpagent.Tools(agents...) // agenttool.Set; tools.Close() stops the agents
 ```
 
-The prompt tool's `Result.Details` is an `*acpagent.Transcript` (agent
-messages, tool calls, permission decisions, plan), which is
-`agenttool.Recordable` under `acp-mcp:turn`.
+Pass `acpagent.WithEvents(sink)` to `acpagent.New` to receive activity
+that happens outside a turn. An `agenttool.LocalEvents` works as the
+sink, and the harness then watches it as an `EventSource`.
 
 **A shell** –
 
 ```sh
 acp-mcp run claude_code "Summarise the failing tests in ./pkg/foo"
 acp-mcp run -cwd "$PWD" -mode plan -json codex - < brief.md
+acp-mcp run -attach screenshot.png claude_code "What is wrong with this layout?"
 ```
 
 In `run`, status lines go to stderr and the answer to stdout (`-stream`
 streams the text as it arrives; `-json` prints the transcript instead).
-Permission questions are asked on the terminal when there is one;
-otherwise they are refused. `-session` works only with agents that support
+Permission requests and the agent's own questions are asked on the
+terminal when there is one; otherwise they are refused. `-session` works only with agents that support
 `session/load`, because every `run` starts a new agent process.
 
 ## Develop

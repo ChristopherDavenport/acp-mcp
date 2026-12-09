@@ -33,6 +33,8 @@ func (c *client) SessionUpdate(_ context.Context, n acp.SessionNotification) err
 	if s := c.session(n.SessionId); s != nil {
 		if t := s.cur.Load(); t != nil {
 			t.update(n.Update)
+		} else {
+			c.agent.idleUpdate(s, n.Update)
 		}
 	}
 	return nil
@@ -40,12 +42,16 @@ func (c *client) SessionUpdate(_ context.Context, n acp.SessionNotification) err
 
 func (c *client) RequestPermission(ctx context.Context, req acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
 	var t *turn
-	if s := c.session(req.SessionId); s != nil {
+	s := c.session(req.SessionId)
+	if s != nil {
 		t = s.cur.Load()
 	}
 	d := c.agent.decide(ctx, t, req)
 	if t != nil {
 		t.permission(d)
+	} else if s != nil && d.By == "nobody" {
+		c.agent.flushIdle(s)
+		c.agent.emit(Activity{Agent: c.agent.spec.Name, SessionID: string(s.id), Kind: ActivityPermissionRefused, Title: d.Title}, s.cause())
 	}
 	if d.Option == "" {
 		return acp.RequestPermissionResponse{Outcome: acp.RequestPermissionOutcome{Cancelled: &acp.RequestPermissionOutcomeCancelled{}}}, nil
@@ -306,12 +312,110 @@ func (c *client) ReleaseTerminal(_ context.Context, req acp.ReleaseTerminalReque
 	return acp.ReleaseTerminalResponse{}, c.proc.terms.release(string(req.SessionId), req.TerminalId)
 }
 
-// CreateElicitation is refused: the client does not advertise
-// elicitation, so a conforming agent does not ask.
-func (c *client) CreateElicitation(context.Context, acp.CreateElicitationRequest) (acp.CreateElicitationResponse, error) {
-	return acp.CreateElicitationResponse{}, acp.NewMethodNotFound(acp.ClientMethodElicitationCreate)
+// CreateElicitation puts the agent's question to the user through the
+// elicitor of the turn of the session it names, or of the caller opening
+// a session for a question scoped to that request. With nobody to ask
+// it is cancelled.
+func (c *client) CreateElicitation(_ context.Context, req acp.CreateElicitationRequest) (acp.CreateElicitationResponse, error) {
+	var (
+		q     agenttool.Elicitation
+		scope *acp.ElicitationSessionScope
+		rec   = QuestionRecord{Mode: "form"}
+	)
+	switch {
+	case req.Form != nil:
+		schema, err := formSchema(req.Form.RequestedSchema)
+		if err != nil {
+			return acp.CreateElicitationResponse{}, acp.NewInvalidParams(map[string]any{"error": err.Error()})
+		}
+		q = agenttool.Elicitation{Message: req.Form.Message, Schema: schema}
+		scope = req.Form.Session
+	case req.Url != nil:
+		q = agenttool.Elicitation{Message: req.Url.Message, URL: req.Url.Url}
+		scope = req.Url.Session
+		rec.Mode = "url"
+	default:
+		return elicitAnswer(agenttool.ActionCancel, nil)
+	}
+	q.Message = fmt.Sprintf("ACP agent %q asks: %s", c.agent.spec.Name, q.Message)
+	rec.Message = q.Message
+
+	var (
+		t      *turn
+		askCtx context.Context
+	)
+	if scope != nil {
+		if s := c.session(scope.SessionId); s != nil {
+			t = s.cur.Load()
+		}
+	}
+	if t != nil {
+		askCtx = t.ctx
+	} else if sp := c.proc.setup.Load(); sp != nil {
+		askCtx = *sp
+	}
+	var el agenttool.Elicitor
+	if askCtx != nil {
+		el, _ = agenttool.ElicitorFrom(askCtx)
+	}
+	if el == nil {
+		rec.Action, rec.By, rec.Note = string(agenttool.ActionCancel), "nobody", "no user to ask"
+		if t != nil {
+			t.question(rec)
+		}
+		return elicitAnswer(agenttool.ActionCancel, nil)
+	}
+	ans, err := el(askCtx, q)
+	if err == nil {
+		err = q.Check(ans)
+	}
+	if err != nil {
+		ans = agenttool.Answer{Action: agenttool.ActionCancel, By: "nobody", Note: "asking failed: " + err.Error()}
+	}
+	rec.Action, rec.By, rec.Note = string(ans.Action), cmpOr(ans.By, agenttool.ByHuman), ans.Note
+	if t != nil {
+		t.question(rec)
+	}
+	if ans.Action != agenttool.ActionAccept || req.Url != nil {
+		return elicitAnswer(ans.Action, nil)
+	}
+	var content map[string]acp.ElicitationContentValue
+	if len(ans.Content) > 0 {
+		if err := json.Unmarshal(ans.Content, &content); err != nil {
+			return elicitAnswer(agenttool.ActionCancel, nil)
+		}
+	}
+	return elicitAnswer(agenttool.ActionAccept, content)
 }
 
-func (c *client) CompleteElicitation(context.Context, acp.CompleteElicitationNotification) error {
+func elicitAnswer(a agenttool.Action, content map[string]acp.ElicitationContentValue) (acp.CreateElicitationResponse, error) {
+	switch a {
+	case agenttool.ActionAccept:
+		return acp.CreateElicitationResponse{Accept: &acp.CreateElicitationAccept{Action: "accept", Content: content}}, nil
+	case agenttool.ActionDecline:
+		return acp.CreateElicitationResponse{Decline: &acp.CreateElicitationDecline{Action: "decline"}}, nil
+	}
+	return acp.CreateElicitationResponse{Cancel: &acp.CreateElicitationCancel{Action: "cancel"}}, nil
+}
+
+// formSchema is an ACP form schema as the JSON Schema object an
+// agenttool.Elicitation carries.
+func formSchema(s acp.ElicitationSchema) (json.RawMessage, error) {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	m["type"] = json.RawMessage(`"object"`)
+	return json.Marshal(m)
+}
+
+// CompleteElicitation is the agent saying a URL question was answered
+// out of band; the answer was already given when the user accepted.
+func (c *client) CompleteElicitation(_ context.Context, n acp.CompleteElicitationNotification) error {
+	c.agent.logger.Debug("elicitation complete", "id", n.ElicitationId)
 	return nil
 }

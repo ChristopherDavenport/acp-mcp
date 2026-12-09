@@ -16,3 +16,7 @@ func signalGroup(cmd *exec.Cmd, _ bool) {
 }
 
 func signalOf(*os.ProcessState) (string, bool) { return "", false }
+
+func processStart(int) string { return "" }
+
+func killGroup(int) {}
