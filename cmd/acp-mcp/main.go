@@ -14,12 +14,14 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -73,7 +75,7 @@ func run(ctx context.Context, args []string) error {
 }
 
 const usage = `usage:
-  acp-mcp [serve] [-config FILE] [-http ADDR] [-v]   serve the agents' tools over MCP
+  acp-mcp [serve] [-config FILE] [-http ADDR] [-token TOKEN] [-v]   serve the agents' tools over MCP
   acp-mcp run [-config FILE] [-session ID] [-cwd DIR] [-mode MODE] [-attach FILE]... [-permission ask|allow|deny] [-json] [-stream] AGENT PROMPT...
   acp-mcp list [-config FILE]`
 
@@ -126,9 +128,15 @@ func serve(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	config := fs.String("config", "", "config file")
 	addr := fs.String("http", "", "serve streamable HTTP on this address instead of stdio")
+	token := fs.String("token", os.Getenv("ACP_MCP_TOKEN"), "bearer token HTTP clients must send (default $ACP_MCP_TOKEN); required off loopback")
 	verbose := fs.Bool("v", false, "log debug output to stderr")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *addr != "" {
+		if err := checkListen(*addr, *token); err != nil {
+			return err
+		}
 	}
 	logger := newLogger(*verbose)
 	activity := &agenttool.LocalEvents{}
@@ -154,8 +162,7 @@ func serve(ctx context.Context, args []string) error {
 		}
 		return err
 	}
-	h := events.HTTPHandler(sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return srv }, nil))
-	hs := &http.Server{Addr: *addr, Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	hs := &http.Server{Addr: *addr, Handler: httpHandler(srv, events, *token), ReadHeaderTimeout: 10 * time.Second}
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServe() }()
 	logger.Info("serving MCP over HTTP", "addr", *addr)
@@ -167,6 +174,44 @@ func serve(ctx context.Context, args []string) error {
 		defer cancel()
 		return hs.Shutdown(sctx)
 	}
+}
+
+// checkListen refuses to serve on an address other hosts can reach
+// without a token: whoever reaches the port drives the agents, and with
+// terminal on runs commands on this host.
+func checkListen(addr, token string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("-http %q: %w", addr, err)
+	}
+	if token != "" || host == "localhost" {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("-http %q is reachable from other hosts: set -token or $ACP_MCP_TOKEN, or listen on 127.0.0.1", addr)
+}
+
+// httpHandler serves srv and its events over streamable HTTP. Browser
+// requests from another origin are refused (the SDK already refuses a
+// foreign Host on a loopback address), and with a token every request
+// must carry it as a bearer token.
+func httpHandler(srv *sdk.Server, events *mcpserver.Events, token string) http.Handler {
+	h := events.HTTPHandler(sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return srv },
+		&sdk.StreamableHTTPOptions{CrossOriginProtection: http.NewCrossOriginProtection()}))
+	if token == "" {
+		return h
+	}
+	want := []byte("Bearer " + token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="acp-mcp"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // newServer is the MCP server of tools: their calls, MCP Tasks for a

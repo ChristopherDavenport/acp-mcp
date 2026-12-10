@@ -108,6 +108,18 @@ args = ["-config", "/home/you/.config/acp-mcp/config.json"]
 ```
 
 **Any MCP client over HTTP** – `acp-mcp serve -http 127.0.0.1:8765` (streamable HTTP).
+Whoever reaches the port drives the agents, and with `terminal` on runs
+commands on this host, so:
+
+- an address other hosts can reach (`:8765`, `0.0.0.0:8765`, a LAN IP)
+  is refused unless a token is set, with `-token` or, kept out of `ps`,
+  `$ACP_MCP_TOKEN`;
+- with a token, every request must send `Authorization: Bearer <token>`;
+- browser requests from another origin are refused, and so is a foreign
+  `Host` on a loopback address (DNS rebinding).
+
+Serve it remotely behind TLS (a reverse proxy); the token is sent in clear
+otherwise.
 
 **A Go harness** – take the tools directly:
 
@@ -149,4 +161,13 @@ make check   # gofmt, go vet, go test -race
 The tests drive a fake ACP agent: the test binary re-executes itself as
 the agent, so the real process, stdio and protocol path is exercised.
 `TestMCP` goes through `agenttool/mcpserver` end to end, including
-elicitation.
+elicitation. CI (`.github/workflows/ci.yml`) runs `make check` on Linux
+and macOS, builds and vets on Windows, and runs govulncheck.
+
+`acp-mcp version` (and the version sent to agents and MCP clients) comes
+from the build: the tag under `go install …@vX.Y.Z`, the stamped VCS
+version under `go build`. Release by pushing a `vX.Y.Z` tag.
+
+## License
+
+MIT; see [LICENSE](LICENSE).

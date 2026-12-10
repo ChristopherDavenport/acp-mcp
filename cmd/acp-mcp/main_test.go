@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"encoding/json"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -101,4 +103,66 @@ func TestAskTTY(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCheckListen(t *testing.T) {
+	tests := []struct {
+		addr, token string
+		ok          bool
+	}{
+		{"127.0.0.1:8765", "", true},
+		{"[::1]:8765", "", true},
+		{"localhost:8765", "", true},
+		{":8765", "", false},
+		{"0.0.0.0:8765", "", false},
+		{"192.168.1.5:8765", "", false},
+		{"example.com:8765", "", false},
+		{"0.0.0.0:8765", "s3cret", true},
+		{"no-port", "", false},
+	}
+	for _, tt := range tests {
+		if err := checkListen(tt.addr, tt.token); (err == nil) != tt.ok {
+			t.Errorf("checkListen(%q, %q) = %v, want ok %v", tt.addr, tt.token, err, tt.ok)
+		}
+	}
+}
+
+// TestHTTPToken connects over streamable HTTP with and without the token.
+func TestHTTPToken(t *testing.T) {
+	ctx := t.Context()
+	srv, events, err := newServer(ctx, agenttool.Set{acpagent.ListTool()}, &agenttool.LocalEvents{}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer events.Close()
+	ts := httptest.NewServer(httpHandler(srv, events, "s3cret"))
+	defer ts.Close()
+
+	connect := func(token string) error {
+		hc := &http.Client{Transport: bearer{token}}
+		remote, err := mcpclient.Connect(ctx, &sdk.StreamableClientTransport{Endpoint: ts.URL, HTTPClient: hc})
+		if err == nil {
+			remote.Close()
+		}
+		return err
+	}
+	if err := connect("s3cret"); err != nil {
+		t.Errorf("with the token: %v", err)
+	}
+	if err := connect("wrong"); err == nil {
+		t.Error("with a wrong token: connected")
+	}
+	if err := connect(""); err == nil {
+		t.Error("without a token: connected")
+	}
+}
+
+type bearer struct{ token string }
+
+func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
+	if b.token != "" {
+		r = r.Clone(r.Context())
+		r.Header.Set("Authorization", "Bearer "+b.token)
+	}
+	return http.DefaultTransport.RoundTrip(r)
 }

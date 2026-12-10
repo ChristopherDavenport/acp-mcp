@@ -19,9 +19,6 @@ import (
 	acp "github.com/coder/acp-go-sdk"
 )
 
-// Version is reported to agents as the client's version.
-var Version = "0.1.0"
-
 const (
 	// startTimeout bounds starting an agent and initializing it; an
 	// agent started through npx may install itself first.
